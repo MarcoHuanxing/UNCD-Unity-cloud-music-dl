@@ -163,8 +163,11 @@ namespace NCMDownloader
 
             foreach (string c in candidates)
             {
-                string cn = NormalizeToken(Path.GetFileNameWithoutExtension(c));
+                string cStem = Path.GetFileNameWithoutExtension(c);
+                string cn = NormalizeToken(cStem);
                 if (cn == normRaw || cn == normClean) return c;
+                if (!string.IsNullOrEmpty(normTitle) && NormalizeToken(StripKnownPrefixes(cStem)) == normTitle)
+                    return c;
             }
             if (!string.IsNullOrEmpty(normTitle) && normTitle.Length >= 2)
             {
@@ -202,6 +205,8 @@ namespace NCMDownloader
 
                 string cn = NormalizeToken(stem);
                 if (cn == normClean || cn == NormalizeToken(rawStem)) return c;
+                if (!string.IsNullOrEmpty(normTitle) && NormalizeToken(StripKnownPrefixes(stem)) == normTitle)
+                    return c;
                 if (!string.IsNullOrEmpty(normTitle) && normTitle.Length >= 2 &&
                     (cn.StartsWith(normTitle, StringComparison.OrdinalIgnoreCase) || cn == normTitle))
                 {

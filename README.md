@@ -8,6 +8,7 @@
    - 支持直接粘贴网易云链接、App 分享文本、`163cn.tv` 短链或纯数字 ID（单曲 / 歌单 / 专辑 / 歌手热门）。
    - 支持在线关键词搜歌 / 搜歌单 / 搜专辑并勾选批量加入队列。
    - 同时下载音频（`320k / 192k / 128k / FLAC` 及自动降级）、独立高清专辑封面（`.jpg`）与原文 + 翻译歌词（`.lrc` / `.tr.lrc`）。
+   - 内置纯 C# 二维码生成器，支持在 Unity 编辑器内直接使用手机网易云音乐 App **扫码登录**自动获取并本机私有保存 `MUSIC_U` Cookie（也保留手动填写入口）。
 2. **开箱即用的一键封装配置**
    - 自动配置 Unity `AudioImporter`（关闭 `Load In Background`、设为 `DecompressOnLoad`）与封面 `TextureImporter`（关闭 Mipmap、启用压缩）。
    - 自动识别工程内字体，输出标准 `vams.bake/1` 曲包配置文件；若工程中存在 `Assets/VAMS/Configs`，自动同步写入，在播放器「曲包档位」下拉框中即可直接选中烘焙。

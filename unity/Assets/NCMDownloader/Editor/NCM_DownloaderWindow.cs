@@ -30,8 +30,18 @@ namespace NCMDownloader
         private bool _overwriteExtractedCovers = false;
 
         private string _musicU = string.Empty;
+        private string _accountNickname = string.Empty;
+        private int _accountVipType;
         private bool _showCookieField;
+        private bool _showManualCookie;
         private bool _showAdvancedExport;
+
+        // QR code login session state (independent from download queue busy state)
+        private CancellationTokenSource _qrCts;
+        private bool _qrActive;
+        private bool _qrExpired;
+        private string _qrStatusText = string.Empty;
+        private Texture2D _qrTexture;
 
         private int _selectedQueueIndex = -1;
         private Vector2 _mainScroll;
@@ -49,6 +59,8 @@ namespace NCMDownloader
 
         private const string PrefsSettingsKey = "NCMDownloader_Settings_v1";
         private const string PrefsCookieKey = "NCMDownloader_Cookie_v1";
+        private const string PrefsAccountNickKey = "NCMDownloader_AccountNick_v1";
+        private const string PrefsAccountVipKey = "NCMDownloader_AccountVip_v1";
 
         [MenuItem("Tools/VAMS/Music Downloader", false, 30)]
         public static void Open()
@@ -68,8 +80,17 @@ namespace NCMDownloader
 
         private void OnDisable()
         {
+            CancelQrLogin(clearStatus: true);
             EditorApplication.update -= PollMainThreadActions;
             SavePrefs();
+        }
+
+        private void OnDestroy()
+        {
+            CancelQrLogin(clearStatus: true);
+            _cts?.Cancel();
+            _cts?.Dispose();
+            _cts = null;
         }
 
         private void PollMainThreadActions()
@@ -126,13 +147,25 @@ namespace NCMDownloader
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
             EditorGUILayout.BeginHorizontal();
             EditorGUILayout.LabelField("VAMS · 网易云音乐下载器 (独立模块)", EditorStyles.boldLabel, GUILayout.ExpandWidth(true));
+            if (string.IsNullOrWhiteSpace(_musicU))
+            {
+                if (GUILayout.Button("扫码登录", EditorStyles.miniButton, GUILayout.Width(64f)))
+                {
+                    _activeTab = 3;
+                    StartQrLogin();
+                }
+            }
+            else
+            {
+                if (GUILayout.Button("账号设置", EditorStyles.miniButton, GUILayout.Width(64f)))
+                    _activeTab = 3;
+            }
             EditorGUILayout.LabelField("v" + NCMVersion.Semver, EditorStyles.miniLabel, GUILayout.Width(44f));
             EditorGUILayout.EndHorizontal();
 
             int selectedCount = CountSelectedQueue();
-            string cookieStatus = string.IsNullOrWhiteSpace(_musicU) ? "匿名模式" : "已配置 Cookie";
             EditorGUILayout.LabelField(
-                $"队列 {selectedCount}/{_queue.Count} 首 · 输出 {_settings.outputFolderAsset} · {cookieStatus}",
+                $"队列 {selectedCount}/{_queue.Count} 首 · 输出 {_settings.outputFolderAsset} · {FormatAccountSummary()}",
                 EditorStyles.miniLabel);
             EditorGUILayout.EndVertical();
         }
@@ -202,9 +235,10 @@ namespace NCMDownloader
                 if (_searchType == NCMSearchType.Song && GUILayout.Button("全部加入队列", GUILayout.Width(96f)))
                 {
                     int added = 0;
+                    var usedKeys = BuildUsedKeySet();
                     foreach (var item in _searchResults)
                     {
-                        if (item.asTrack != null && AddTrackToQueue(CloneTrack(item.asTrack))) added++;
+                        if (item.asTrack != null && AddTrackToQueue(CloneTrack(item.asTrack), usedKeys)) added++;
                     }
                     AddLog($"已加入 {added} 首搜索曲目到队列。");
                 }
@@ -263,6 +297,8 @@ namespace NCMDownloader
             if (GUILayout.Button("全选", GUILayout.Width(48f))) SetAllSelected(true);
             if (GUILayout.Button("反选", GUILayout.Width(48f))) InvertSelected();
             if (GUILayout.Button("去重", GUILayout.Width(48f))) DeduplicateQueue();
+            if (GUILayout.Button(new GUIContent("统一标识", "将队列中所有歌曲的歌曲标识重新与歌曲名统一"), GUILayout.Width(68f)))
+                SyncAllSongKeysToTitles();
             if (GUILayout.Button("清空", GUILayout.Width(48f)) &&
                 (_queue.Count == 0 || EditorUtility.DisplayDialog("清空队列", "确定清空当前全部曲目？", "清空", "取消")))
             {
@@ -307,8 +343,37 @@ namespace NCMDownloader
                 var cur = _queue[_selectedQueueIndex];
                 EditorGUILayout.Space(4f);
                 EditorGUILayout.LabelField("选中曲目详情（导出时写入配置）", EditorStyles.miniBoldLabel);
-                cur.songKey = EditorGUILayout.TextField("SongKey (ASCII)", cur.songKey);
-                cur.title = EditorGUILayout.TextField("标题", cur.title);
+
+                string prevTitle = cur.title;
+                EditorGUI.BeginChangeCheck();
+                cur.title = EditorGUILayout.TextField("歌曲名", cur.title);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    var otherKeys = BuildUsedKeySet(_selectedQueueIndex);
+                    string oldAutoKey = NCMPaths.BuildSafeSongKey(
+                        prevTitle, cur.songId, _selectedQueueIndex + 1,
+                        new HashSet<string>(otherKeys, StringComparer.OrdinalIgnoreCase));
+                    string oldSanitized = NCMPaths.SanitizeSongKey(prevTitle);
+                    if (string.IsNullOrWhiteSpace(cur.songKey) ||
+                        string.Equals(cur.songKey, oldAutoKey, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cur.songKey, oldSanitized, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cur.songKey, prevTitle, StringComparison.OrdinalIgnoreCase))
+                    {
+                        cur.songKey = NCMPaths.BuildSafeSongKey(cur.title, cur.songId, _selectedQueueIndex + 1, otherKeys);
+                    }
+                }
+
+                EditorGUILayout.BeginHorizontal();
+                cur.songKey = EditorGUILayout.TextField(
+                    new GUIContent("歌曲标识", "默认与歌曲名保持统一（支持中/日/英等字符），将直接用于 VAMS 列表与菜单显示"),
+                    cur.songKey);
+                if (GUILayout.Button("同步歌名", GUILayout.Width(68f)))
+                {
+                    var otherKeys = BuildUsedKeySet(_selectedQueueIndex);
+                    cur.songKey = NCMPaths.BuildSafeSongKey(cur.title, cur.songId, _selectedQueueIndex + 1, otherKeys);
+                }
+                EditorGUILayout.EndHorizontal();
+
                 cur.artist = EditorGUILayout.TextField("歌手", cur.artist);
                 if (!string.IsNullOrEmpty(cur.localAudioAssetPath))
                     EditorGUILayout.LabelField("本地音频", cur.localAudioAssetPath, EditorStyles.miniLabel);
@@ -469,12 +534,71 @@ namespace NCMDownloader
         private void DrawSettingsAndLogsTab()
         {
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-            EditorGUILayout.LabelField("网易云账号 Cookie（可选，仅本机 EditorPrefs 私有保存）", EditorStyles.boldLabel);
-            _showCookieField = EditorGUILayout.Toggle("显示明文 Cookie", _showCookieField);
-            _musicU = _showCookieField
-                ? EditorGUILayout.TextField("MUSIC_U", _musicU)
-                : EditorGUILayout.PasswordField("MUSIC_U", _musicU);
-            EditorGUILayout.HelpBox("仅用于个人账号已购/VIP 音质获取。Cookie 不会写入工程文件或导出的 JSON 配置中。", MessageType.None);
+            EditorGUILayout.LabelField("网易云账号登录（扫码自动获取 Cookie，仅本机 EditorPrefs 私有保存）", EditorStyles.boldLabel);
+
+            EditorGUILayout.BeginHorizontal();
+            EditorGUILayout.LabelField("当前状态：" + FormatAccountSummary(), EditorStyles.miniBoldLabel);
+            GUILayout.FlexibleSpace();
+            if (GUILayout.Button(_qrActive ? "刷新二维码" : "扫码登录", GUILayout.Width(84f)))
+                StartQrLogin();
+            if (!string.IsNullOrWhiteSpace(_musicU))
+            {
+                if (GUILayout.Button("验证状态", GUILayout.Width(68f)))
+                    StartVerifyAccount();
+                if (GUILayout.Button("退出登录", GUILayout.Width(68f)))
+                    LogoutAccount();
+            }
+            EditorGUILayout.EndHorizontal();
+
+            if (_qrActive || !string.IsNullOrEmpty(_qrStatusText))
+            {
+                EditorGUILayout.Space(6f);
+                EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+                EditorGUILayout.BeginHorizontal();
+                if (_qrTexture != null)
+                {
+                    Rect qrRect = GUILayoutUtility.GetRect(172f, 172f, GUILayout.Width(172f), GUILayout.Height(172f));
+                    EditorGUI.DrawPreviewTexture(qrRect, _qrTexture, null, ScaleMode.ScaleToFit);
+                    GUILayout.Space(10f);
+                }
+
+                EditorGUILayout.BeginVertical();
+                EditorGUILayout.LabelField("手机网易云音乐 App 扫码登录", EditorStyles.boldLabel);
+                EditorGUILayout.Space(4f);
+                EditorGUILayout.LabelField(_qrStatusText, EditorStyles.wordWrappedLabel);
+                EditorGUILayout.Space(6f);
+                EditorGUILayout.BeginHorizontal();
+                if (_qrExpired && GUILayout.Button("重新获取二维码", GUILayout.Width(112f)))
+                    StartQrLogin();
+                if (_qrActive && GUILayout.Button("取消扫码", GUILayout.Width(76f)))
+                    CancelQrLogin(clearStatus: true);
+                EditorGUILayout.EndHorizontal();
+                EditorGUILayout.EndVertical();
+
+                EditorGUILayout.EndHorizontal();
+                EditorGUILayout.EndVertical();
+            }
+
+            EditorGUILayout.Space(4f);
+            _showManualCookie = EditorGUILayout.Foldout(_showManualCookie, "高级：手动填写 / 查看 MUSIC_U Cookie", true);
+            if (_showManualCookie)
+            {
+                EditorGUI.indentLevel++;
+                _showCookieField = EditorGUILayout.Toggle("显示明文 Cookie", _showCookieField);
+                EditorGUI.BeginChangeCheck();
+                _musicU = _showCookieField
+                    ? EditorGUILayout.TextField("MUSIC_U", _musicU)
+                    : EditorGUILayout.PasswordField("MUSIC_U", _musicU);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    _accountNickname = string.Empty;
+                    _accountVipType = 0;
+                    SavePrefs();
+                }
+                EditorGUI.indentLevel--;
+            }
+
+            EditorGUILayout.HelpBox("扫码登录成功后会自动保存 MUSIC_U 到本机 EditorPrefs，用于获取个人账号已购/VIP 音质；凭证不会写入工程文件或导出的 JSON 配置中。", MessageType.None);
             EditorGUILayout.EndVertical();
 
             EditorGUILayout.Space(6f);
@@ -495,6 +619,225 @@ namespace NCMDownloader
         // -----------------------------------------------------------------
         // Async Actions
         // -----------------------------------------------------------------
+
+        private void StartQrLogin()
+        {
+            CancelQrLogin(clearStatus: false);
+            _qrCts = new CancellationTokenSource();
+            var ct = _qrCts.Token;
+
+            _qrActive = true;
+            _qrExpired = false;
+            _qrStatusText = "正在向网易云请求登录二维码...";
+            Repaint();
+
+            Task.Run(async () =>
+            {
+                try
+                {
+                    using (var api = new NCMApiClient(string.Empty))
+                    {
+                        var qrInfo = await api.CreateQrLoginKeyAsync(ct);
+                        bool[,] matrix = NCMQrCode.Encode(qrInfo.qrUrl);
+
+                        EnqueueMainThread(() =>
+                        {
+                            if (ct.IsCancellationRequested) return;
+                            DestroyQrTexture();
+                            _qrTexture = NCMQrCode.CreateTexture(matrix, 6, 4);
+                            _qrStatusText = "请打开手机「网易云音乐」App 扫描左侧二维码登录...";
+                            AddLog("已生成扫码登录二维码，等待手机扫码。");
+                        });
+
+                        while (!ct.IsCancellationRequested)
+                        {
+                            await Task.Delay(2000, ct);
+                            var poll = await api.PollQrLoginAsync(qrInfo.unikey, qrInfo.qrType, ct);
+
+                            if (poll.code == 801)
+                            {
+                                continue;
+                            }
+                            if (poll.code == 802)
+                            {
+                                string nick = poll.nickname;
+                                EnqueueMainThread(() =>
+                                {
+                                    if (ct.IsCancellationRequested) return;
+                                    _qrStatusText = string.IsNullOrEmpty(nick)
+                                        ? "已扫码，请在手机上点击「确认登录」..."
+                                        : $"已扫码（{nick}），请在手机上点击「确认登录」...";
+                                });
+                                continue;
+                            }
+                            if (poll.code == 800)
+                            {
+                                EnqueueMainThread(() =>
+                                {
+                                    if (ct.IsCancellationRequested) return;
+                                    _qrActive = false;
+                                    _qrExpired = true;
+                                    _qrStatusText = "二维码已过期，请点击「重新获取二维码」。";
+                                    AddLog("扫码登录二维码已过期。");
+                                });
+                                return;
+                            }
+                            if (poll.code == 803)
+                            {
+                                if (string.IsNullOrEmpty(poll.musicU))
+                                {
+                                    EnqueueMainThread(() =>
+                                    {
+                                        if (ct.IsCancellationRequested) return;
+                                        _qrActive = false;
+                                        _qrExpired = true;
+                                        _qrStatusText = "授权已确认，但响应头中未返回 MUSIC_U，请重试或改用手动填写 Cookie。";
+                                        AddLog("扫码登录返回 803，但未提取到 MUSIC_U。");
+                                    });
+                                    return;
+                                }
+
+                                api.SetCookie(poll.musicU);
+                                NCMAccountProfile profile = null;
+                                try { profile = await api.FetchAccountProfileAsync(ct); }
+                                catch (Exception) { }
+
+                                EnqueueMainThread(() =>
+                                {
+                                    if (ct.IsCancellationRequested) return;
+                                    _musicU = poll.musicU;
+                                    if (profile != null && profile.isLoggedIn)
+                                    {
+                                        _accountNickname = profile.nickname;
+                                        _accountVipType = profile.vipType;
+                                    }
+                                    else if (!string.IsNullOrEmpty(poll.nickname))
+                                    {
+                                        _accountNickname = poll.nickname;
+                                        _accountVipType = 0;
+                                    }
+                                    SavePrefs();
+                                    CancelQrLogin(clearStatus: false);
+                                    _qrStatusText = $"登录成功！当前账号：{FormatAccountSummary()}";
+                                    AddLog("扫码登录成功，已自动保存 MUSIC_U：" + FormatAccountSummary());
+                                });
+                                return;
+                            }
+
+                            // Unexpected status (e.g. risk control -462 / 8821)
+                            string errMsg = string.IsNullOrEmpty(poll.message)
+                                ? $"状态码 {poll.code}"
+                                : $"code={poll.code}: {poll.message}";
+                            EnqueueMainThread(() =>
+                            {
+                                if (ct.IsCancellationRequested) return;
+                                _qrActive = false;
+                                _qrExpired = true;
+                                _qrStatusText = $"扫码登录中断（{errMsg}）。可重试刷新二维码，或在下方展开手动填写 MUSIC_U。";
+                                AddLog("扫码登录中断：" + errMsg);
+                            });
+                            return;
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Cancelled cleanly by user or window close.
+                }
+                catch (Exception ex)
+                {
+                    EnqueueMainThread(() =>
+                    {
+                        _qrActive = false;
+                        _qrExpired = true;
+                        _qrStatusText = "扫码登录失败：" + ex.Message;
+                        AddLog("扫码登录异常：" + ex.Message);
+                    });
+                }
+            });
+        }
+
+        private void StartVerifyAccount()
+        {
+            if (string.IsNullOrWhiteSpace(_musicU)) return;
+            string cookieCopy = _musicU;
+            AddLog("正在验证当前 Cookie 登录状态...");
+
+            Task.Run(async () =>
+            {
+                try
+                {
+                    using (var api = new NCMApiClient(cookieCopy))
+                    {
+                        var profile = await api.FetchAccountProfileAsync(CancellationToken.None);
+                        EnqueueMainThread(() =>
+                        {
+                            if (profile.isLoggedIn)
+                            {
+                                _accountNickname = profile.nickname;
+                                _accountVipType = profile.vipType;
+                                SavePrefs();
+                                AddLog("账号状态有效：" + FormatAccountSummary());
+                            }
+                            else
+                            {
+                                _accountNickname = string.Empty;
+                                _accountVipType = 0;
+                                SavePrefs();
+                                AddLog("当前 Cookie 可能已过期或无效，建议重新扫码登录。");
+                            }
+                        });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    EnqueueMainThread(() => AddLog("验证账号状态失败：" + ex.Message));
+                }
+            });
+        }
+
+        private void LogoutAccount()
+        {
+            CancelQrLogin(clearStatus: true);
+            _musicU = string.Empty;
+            _accountNickname = string.Empty;
+            _accountVipType = 0;
+            SavePrefs();
+            AddLog("已退出网易云账号并清空本机保存的 Cookie。");
+            Repaint();
+        }
+
+        private void CancelQrLogin(bool clearStatus)
+        {
+            if (_qrCts != null)
+            {
+                try { _qrCts.Cancel(); } catch (Exception) { }
+                _qrCts.Dispose();
+                _qrCts = null;
+            }
+            _qrActive = false;
+            _qrExpired = false;
+            DestroyQrTexture();
+            if (clearStatus) _qrStatusText = string.Empty;
+        }
+
+        private void DestroyQrTexture()
+        {
+            if (_qrTexture != null)
+            {
+                UnityEngine.Object.DestroyImmediate(_qrTexture);
+                _qrTexture = null;
+            }
+        }
+
+        private string FormatAccountSummary()
+        {
+            if (string.IsNullOrWhiteSpace(_musicU))
+                return "匿名模式";
+            if (!string.IsNullOrEmpty(_accountNickname))
+                return _accountVipType > 0 ? $"已登录：{_accountNickname} [VIP]" : $"已登录：{_accountNickname}";
+            return "已配置 Cookie";
+        }
 
         private void StartResolveTarget(string rawInput, NCMTargetType hint)
         {
@@ -518,9 +861,7 @@ namespace NCMDownloader
                             var usedKeys = BuildUsedKeySet();
                             foreach (var t in resolved.tracks)
                             {
-                                if (string.IsNullOrEmpty(t.songKey))
-                                    t.songKey = NCMPaths.BuildSafeSongKey(t.title, t.songId, _queue.Count + 1, usedKeys);
-                                if (AddTrackToQueue(t)) added++;
+                                if (AddTrackToQueue(t, usedKeys)) added++;
                             }
                             if ((resolved.type == NCMTargetType.Playlist || resolved.type == NCMTargetType.Album) &&
                                 !string.IsNullOrEmpty(resolved.label))
@@ -599,10 +940,7 @@ namespace NCMDownloader
             {
                 var t = _queue[i];
                 if (!t.selected) continue;
-                if (string.IsNullOrEmpty(t.songKey))
-                    t.songKey = NCMPaths.BuildSafeSongKey(t.title, t.songId, i + 1, usedKeys);
-                else
-                    usedKeys.Add(t.songKey);
+                t.songKey = NCMPaths.BuildSafeSongKey(t.songKey, t.title, t.songId, i + 1, usedKeys);
                 jobs.Add(t);
             }
             if (jobs.Count == 0) return;
@@ -854,7 +1192,7 @@ namespace NCMDownloader
             EditorGUILayout.EndHorizontal();
         }
 
-        private bool AddTrackToQueue(NCMTrackEntry entry)
+        private bool AddTrackToQueue(NCMTrackEntry entry, HashSet<string> usedKeys = null)
         {
             if (entry == null) return false;
             if (entry.songId > 0)
@@ -864,18 +1202,34 @@ namespace NCMDownloader
                     if (existing.songId == entry.songId) return false;
                 }
             }
+            var keys = usedKeys ?? BuildUsedKeySet();
+            entry.songKey = NCMPaths.BuildSafeSongKey(entry.songKey, entry.title, entry.songId, _queue.Count + 1, keys);
             _queue.Add(entry);
             return true;
         }
 
-        private HashSet<string> BuildUsedKeySet()
+        private HashSet<string> BuildUsedKeySet(int excludeIndex = -1)
         {
             var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var t in _queue)
+            for (int i = 0; i < _queue.Count; i++)
             {
+                if (i == excludeIndex) continue;
+                var t = _queue[i];
                 if (!string.IsNullOrEmpty(t.songKey)) set.Add(t.songKey);
             }
             return set;
+        }
+
+        private void SyncAllSongKeysToTitles()
+        {
+            if (_queue.Count == 0) return;
+            var usedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _queue.Count; i++)
+            {
+                var t = _queue[i];
+                t.songKey = NCMPaths.BuildSafeSongKey(t.title, t.songId, i + 1, usedKeys);
+            }
+            AddLog($"已将全部 {_queue.Count} 首曲目的歌曲标识与歌曲名统一。");
         }
 
         private static NCMTrackEntry CloneTrack(NCMTrackEntry src) => new NCMTrackEntry
@@ -979,6 +1333,8 @@ namespace NCMDownloader
         {
             EditorPrefs.SetString(PrefsSettingsKey, JsonUtility.ToJson(_settings));
             EditorPrefs.SetString(PrefsCookieKey, _musicU ?? string.Empty);
+            EditorPrefs.SetString(PrefsAccountNickKey, _accountNickname ?? string.Empty);
+            EditorPrefs.SetInt(PrefsAccountVipKey, _accountVipType);
         }
 
         private void LoadPrefs()
@@ -990,6 +1346,8 @@ namespace NCMDownloader
                 if (loaded != null) _settings = loaded;
             }
             _musicU = EditorPrefs.GetString(PrefsCookieKey, string.Empty);
+            _accountNickname = EditorPrefs.GetString(PrefsAccountNickKey, string.Empty);
+            _accountVipType = EditorPrefs.GetInt(PrefsAccountVipKey, 0);
         }
     }
 }

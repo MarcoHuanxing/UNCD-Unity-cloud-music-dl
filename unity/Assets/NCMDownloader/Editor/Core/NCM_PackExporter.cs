@@ -64,12 +64,8 @@ namespace NCMDownloader
                 for (int i = 0; i < count; i++)
                 {
                     var t = usable[start + i];
-                    string songKey = !string.IsNullOrEmpty(t.songKey)
-                        ? t.songKey
-                        : NCMPaths.BuildSafeSongKey(t.title, t.songId, start + i + 1, usedSongKeys);
-                    if (!string.IsNullOrEmpty(t.songKey))
-                        songKey = EnsureUniqueKey(t.songKey, usedSongKeys);
-
+                    string songKey = NCMPaths.BuildSafeSongKey(t.songKey, t.title, t.songId, start + i + 1, usedSongKeys);
+                    t.songKey = songKey;
                     songObjects.Add(BuildSongDict(t, songKey, settings));
                 }
 
@@ -247,19 +243,6 @@ namespace NCMDownloader
                 ["glyphPadding"] = 8,
                 ["atlasCompress"] = settings.atlasCompress,
             };
-        }
-
-        private static string EnsureUniqueKey(string candidate, HashSet<string> usedKeys)
-        {
-            string unique = NCMPaths.BuildSafeSongKey(candidate, 0, 1, null);
-            string baseKey = unique;
-            int idx = 2;
-            while (!usedKeys.Add(unique))
-            {
-                unique = baseKey + "_" + idx;
-                idx++;
-            }
-            return unique;
         }
     }
 }

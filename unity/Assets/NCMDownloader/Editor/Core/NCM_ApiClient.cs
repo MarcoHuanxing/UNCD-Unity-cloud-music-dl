@@ -46,6 +46,30 @@ namespace NCMDownloader
         public long bitrate;
     }
 
+    public sealed class NCMQrKeyResult
+    {
+        public string unikey = string.Empty;
+        public string qrUrl = string.Empty;
+        public int qrType = 3;
+    }
+
+    public sealed class NCMQrPollResult
+    {
+        public int code; // 800=expired, 801=waiting, 802=confirming, 803=success
+        public string message = string.Empty;
+        public string nickname = string.Empty;
+        public string musicU = string.Empty;
+        public string csrf = string.Empty;
+    }
+
+    public sealed class NCMAccountProfile
+    {
+        public bool isLoggedIn;
+        public long userId;
+        public string nickname = string.Empty;
+        public int vipType;
+    }
+
     public sealed class NCMApiClient : IDisposable
     {
         private const string BaseUrl = "https://music.163.com";
@@ -547,12 +571,149 @@ namespace NCMDownloader
         }
 
         // -----------------------------------------------------------------
+        // QR Code Login & Account Profile
+        // -----------------------------------------------------------------
+
+        public async Task<NCMQrKeyResult> CreateQrLoginKeyAsync(CancellationToken ct)
+        {
+            int[] typesToTry = { 3, 1 };
+            Exception lastErr = null;
+
+            foreach (int qrType in typesToTry)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    var payload = new Dictionary<string, object>
+                    {
+                        ["type"] = qrType,
+                        ["noCheckToken"] = true,
+                        ["csrf_token"] = string.Empty,
+                    };
+
+                    var raw = await PostWeApiRawAsync("/weapi/login/qrcode/unikey", payload, includeAuthCookie: false, ct);
+                    int code = NCMJson.GetInt(raw.json, "code");
+                    string unikey = NCMJson.GetString(raw.json, "unikey");
+                    if (string.IsNullOrEmpty(unikey))
+                        unikey = NCMJson.GetString(raw.json, "codekey");
+
+                    if ((code == 200 || code == 0) && !string.IsNullOrEmpty(unikey))
+                    {
+                        return new NCMQrKeyResult
+                        {
+                            unikey = unikey,
+                            qrUrl = "https://music.163.com/login?codekey=" + Uri.EscapeDataString(unikey),
+                            qrType = qrType,
+                        };
+                    }
+
+                    string msg = NCMJson.GetString(raw.json, "message");
+                    if (string.IsNullOrEmpty(msg)) msg = NCMJson.GetString(raw.json, "msg");
+                    lastErr = new InvalidOperationException($"获取登录二维码失败 (type={qrType}, code={code}): {msg}");
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastErr = ex;
+                }
+            }
+
+            throw lastErr ?? new InvalidOperationException("未能获取网易云扫码登录 Key。");
+        }
+
+        public async Task<NCMQrPollResult> PollQrLoginAsync(string unikey, int qrType, CancellationToken ct)
+        {
+            if (string.IsNullOrEmpty(unikey))
+                throw new ArgumentException("unikey 不能为空", "unikey");
+
+            var payload = new Dictionary<string, object>
+            {
+                ["key"] = unikey,
+                ["type"] = qrType > 0 ? qrType : 3,
+                ["noCheckToken"] = true,
+                ["csrf_token"] = string.Empty,
+            };
+
+            var raw = await PostWeApiRawAsync("/weapi/login/qrcode/client/login", payload, includeAuthCookie: false, ct);
+            int code = NCMJson.GetInt(raw.json, "code");
+            string msg = NCMJson.GetString(raw.json, "message");
+            if (string.IsNullOrEmpty(msg)) msg = NCMJson.GetString(raw.json, "msg");
+            string nickname = NCMJson.GetString(raw.json, "nickname");
+
+            string musicU = string.Empty;
+            string csrf = string.Empty;
+            if (code == 803)
+            {
+                musicU = ExtractCookieFromHeaders(raw.setCookies, "MUSIC_U");
+                csrf = ExtractCookieFromHeaders(raw.setCookies, "__csrf");
+
+                if (string.IsNullOrEmpty(musicU))
+                {
+                    string bodyCookie = NCMJson.GetString(raw.json, "cookie");
+                    if (!string.IsNullOrEmpty(bodyCookie))
+                        musicU = SanitizeCookieValue(bodyCookie);
+                }
+            }
+
+            return new NCMQrPollResult
+            {
+                code = code,
+                message = msg,
+                nickname = nickname,
+                musicU = musicU,
+                csrf = csrf,
+            };
+        }
+
+        public async Task<NCMAccountProfile> FetchAccountProfileAsync(CancellationToken ct)
+        {
+            if (string.IsNullOrEmpty(_musicU))
+                return new NCMAccountProfile { isLoggedIn = false };
+
+            var payload = new Dictionary<string, object>
+            {
+                ["csrf_token"] = string.Empty,
+            };
+
+            var raw = await PostWeApiRawAsync("/weapi/w/nuser/account/get", payload, includeAuthCookie: true, ct);
+            var profile = NCMJson.AsDict(NCMJson.GetPath(raw.json, "profile"));
+            var account = NCMJson.AsDict(NCMJson.GetPath(raw.json, "account"));
+            if (profile == null)
+                return new NCMAccountProfile { isLoggedIn = false };
+
+            bool isAnon = account != null && NCMJson.GetBool(account, "anonimousUser");
+            long uid = NCMJson.GetLong(profile, "userId");
+            if (uid <= 0 && account != null) uid = NCMJson.GetLong(account, "id");
+            string nickname = NCMJson.GetString(profile, "nickname");
+            int vipType = NCMJson.GetInt(profile, "vipType");
+            if (vipType <= 0 && account != null) vipType = NCMJson.GetInt(account, "vipType");
+
+            return new NCMAccountProfile
+            {
+                isLoggedIn = !isAnon && uid > 0 && !string.IsNullOrEmpty(nickname),
+                userId = uid,
+                nickname = nickname,
+                vipType = vipType,
+            };
+        }
+
+        // -----------------------------------------------------------------
         // HTTP & Parsing Helpers
         // -----------------------------------------------------------------
 
-        private async Task<Dictionary<string, object>> PostWeApiAsync(
+        private sealed class WeApiRawResponse
+        {
+            public Dictionary<string, object> json;
+            public List<string> setCookies;
+        }
+
+        private async Task<WeApiRawResponse> PostWeApiRawAsync(
             string path,
             Dictionary<string, object> payload,
+            bool includeAuthCookie,
             CancellationToken ct)
         {
             string jsonBody = NCMJson.Stringify(payload, false);
@@ -560,7 +721,7 @@ namespace NCMDownloader
 
             using (var req = new HttpRequestMessage(HttpMethod.Post, BaseUrl + path))
             {
-                ApplyStandardHeaders(req, includeCookie: true);
+                ApplyStandardHeaders(req, includeCookie: true, includeAuthCookie: includeAuthCookie);
                 req.Content = new FormUrlEncodedContent(new[]
                 {
                     new KeyValuePair<string, string>("params", encrypted.Key),
@@ -577,16 +738,34 @@ namespace NCMDownloader
                     if (parsed == null)
                         throw new InvalidOperationException($"接口返回非 JSON 数据 ({path}): {Truncate(body, 160)}");
 
-                    int code = NCMJson.GetInt(parsed, "code");
-                    if (code != 200 && code != 0)
+                    var cookies = new List<string>();
+                    IEnumerable<string> setCookieValues;
+                    if (resp.Headers.TryGetValues("Set-Cookie", out setCookieValues))
+                        cookies.AddRange(setCookieValues);
+
+                    return new WeApiRawResponse
                     {
-                        string msg = NCMJson.GetString(parsed, "message");
-                        if (string.IsNullOrEmpty(msg)) msg = NCMJson.GetString(parsed, "msg");
-                        throw new InvalidOperationException($"网易云接口错误 code={code}: {msg}");
-                    }
-                    return parsed;
+                        json = parsed,
+                        setCookies = cookies,
+                    };
                 }
             }
+        }
+
+        private async Task<Dictionary<string, object>> PostWeApiAsync(
+            string path,
+            Dictionary<string, object> payload,
+            CancellationToken ct)
+        {
+            var raw = await PostWeApiRawAsync(path, payload, includeAuthCookie: true, ct);
+            int code = NCMJson.GetInt(raw.json, "code");
+            if (code != 200 && code != 0)
+            {
+                string msg = NCMJson.GetString(raw.json, "message");
+                if (string.IsNullOrEmpty(msg)) msg = NCMJson.GetString(raw.json, "msg");
+                throw new InvalidOperationException($"网易云接口错误 code={code}: {msg}");
+            }
+            return raw.json;
         }
 
         private async Task<string> ResolveRedirectUrlAsync(string shortUrl, CancellationToken ct)
@@ -636,7 +815,7 @@ namespace NCMDownloader
             }
         }
 
-        private void ApplyStandardHeaders(HttpRequestMessage req, bool includeCookie)
+        private void ApplyStandardHeaders(HttpRequestMessage req, bool includeCookie, bool includeAuthCookie = true)
         {
             req.Headers.TryAddWithoutValidation("User-Agent", DefaultUserAgent);
             req.Headers.TryAddWithoutValidation("Referer", BaseUrl + "/");
@@ -646,10 +825,29 @@ namespace NCMDownloader
             if (includeCookie)
             {
                 string cookie = "os=pc; appver=2.9.7; channel=netease";
-                if (!string.IsNullOrEmpty(_musicU))
+                if (includeAuthCookie && !string.IsNullOrEmpty(_musicU))
                     cookie += "; MUSIC_U=" + _musicU;
                 req.Headers.TryAddWithoutValidation("Cookie", cookie);
             }
+        }
+
+        private static string ExtractCookieFromHeaders(IList<string> setCookies, string cookieName)
+        {
+            if (setCookies == null || setCookies.Count == 0 || string.IsNullOrEmpty(cookieName))
+                return string.Empty;
+
+            string pattern = @"(?:^|[;,\s])" + Regex.Escape(cookieName) + @"=([^;\s]+)";
+            string found = string.Empty;
+            foreach (string header in setCookies)
+            {
+                if (string.IsNullOrEmpty(header)) continue;
+                var m = Regex.Match(header, pattern, RegexOptions.IgnoreCase);
+                if (!m.Success) continue;
+                string val = m.Groups[1].Value.Trim();
+                if (!string.IsNullOrEmpty(val) && !val.Equals("deleted", StringComparison.OrdinalIgnoreCase))
+                    found = val;
+            }
+            return found;
         }
 
         private static List<NCMTrackEntry> ParseTrackList(List<object> list)

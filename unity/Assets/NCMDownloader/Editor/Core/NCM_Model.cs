@@ -220,33 +220,76 @@ namespace NCMDownloader
             return s;
         }
 
-        /// <summary>
-        /// Builds a clean ASCII-only songKey suitable for Animator states & parameter names.
-        /// </summary>
-        public static string BuildSafeSongKey(string title, long songId, int fallbackIndex, HashSet<string> usedKeys)
+        public const int MaxSongKeyLength = 48;
+
+        private static readonly HashSet<string> WindowsReservedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            var sb = new StringBuilder();
-            if (!string.IsNullOrEmpty(title))
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        };
+
+        /// <summary>
+        /// Sanitizes a song title/key into a Unicode-friendly identifier aligned with VAMS SafeName
+        /// (preserves CJK/Unicode letters, digits, '-' and '_', keeping songKey unified with song title).
+        /// </summary>
+        public static string SanitizeSongKey(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            var sb = new StringBuilder(raw.Length);
+            foreach (char c in raw)
             {
-                foreach (char c in title)
+                if (char.IsLetterOrDigit(c) || c == '-' || c == '_')
                 {
-                    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                        (c >= '0' && c <= '9') || c == '_' || c == '-')
-                    {
-                        sb.Append(c);
-                    }
-                    else if (c == ' ' && sb.Length > 0 && sb[sb.Length - 1] != '_')
-                    {
+                    sb.Append(c);
+                }
+                else if (char.IsWhiteSpace(c) || c == '.' || c == '/' || c == '\\' ||
+                         c == ':' || c == '：' || c == '(' || c == ')' || c == '（' || c == '）' ||
+                         c == '[' || c == ']' || c == '【' || c == '】' || c == '·' || c == '•' ||
+                         c == '~' || c == '～' || c == '+' || c == '&')
+                {
+                    if (sb.Length > 0 && sb[sb.Length - 1] != '_')
                         sb.Append('_');
-                    }
                 }
             }
 
             string candidate = sb.ToString().Trim('_');
-            if (candidate.Length < 2)
+            if (candidate.Length == 0 || candidate.Trim('-').Length == 0)
+                return string.Empty;
+            if (WindowsReservedNames.Contains(candidate))
+                candidate += "_Track";
+            if (candidate.Length > MaxSongKeyLength)
+                candidate = candidate.Substring(0, MaxSongKeyLength).TrimEnd('_');
+            if (candidate.Length == 0 || candidate.Trim('-').Length == 0)
+                return string.Empty;
+            return candidate;
+        }
+
+        /// <summary>
+        /// Builds a clean songKey unified with the song title (preserving Unicode/CJK characters
+        /// and staying within VAMS SafeName constraints).
+        /// </summary>
+        public static string BuildSafeSongKey(string title, long songId, int fallbackIndex, HashSet<string> usedKeys)
+        {
+            return BuildSafeSongKey(title, null, songId, fallbackIndex, usedKeys);
+        }
+
+        /// <summary>
+        /// Builds a clean unique songKey, preferring preferredKey and falling back to fallbackTitle,
+        /// then NCM_{songId} or Song_{fallbackIndex}.
+        /// </summary>
+        public static string BuildSafeSongKey(
+            string preferredKey,
+            string fallbackTitle,
+            long songId,
+            int fallbackIndex,
+            HashSet<string> usedKeys)
+        {
+            string candidate = SanitizeSongKey(preferredKey);
+            if (candidate.Length == 0)
+                candidate = SanitizeSongKey(fallbackTitle);
+            if (candidate.Length == 0)
                 candidate = songId > 0 ? "NCM_" + songId : "Song_" + fallbackIndex;
-            if (candidate.Length > 36)
-                candidate = candidate.Substring(0, 36).Trim('_');
 
             if (usedKeys != null)
             {
@@ -254,7 +297,14 @@ namespace NCMDownloader
                 int suffix = 2;
                 while (!usedKeys.Add(unique))
                 {
-                    unique = candidate + "_" + suffix;
+                    string suffixStr = "_" + suffix;
+                    int maxBase = Math.Max(1, MaxSongKeyLength - suffixStr.Length);
+                    string basePart = candidate.Length > maxBase
+                        ? candidate.Substring(0, maxBase).TrimEnd('_')
+                        : candidate;
+                    if (basePart.Length == 0)
+                        basePart = candidate.Substring(0, Math.Min(candidate.Length, maxBase));
+                    unique = basePart + suffixStr;
                     suffix++;
                 }
                 return unique;
